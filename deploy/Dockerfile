@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # the bot's natural-language agent. The native installer ships a self-contained
 # binary (auto-detects arch, no Node needed); copy it onto PATH for the non-root
 # runtime uid. (Debian's `npm` is avoided — on trixie it pulls a 400-package tree.)
-RUN curl -fsSL https://claude.ai/install.sh | bash -s -- 2.1.195 \
+RUN curl -fsSL https://claude.ai/install.sh | bash -s -- 2.1.358 \
     && cp "$(readlink -f "$HOME/.local/bin/claude")" /usr/local/bin/claude \
     && chmod 755 /usr/local/bin/claude \
     && claude --version
