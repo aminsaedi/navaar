@@ -6,7 +6,12 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from navaar.db.models import Base
-from navaar.db.repository import SyncLogRepository, SyncStateRepository, TrackRepository
+from navaar.db.repository import (
+    ChatMessageRepository,
+    SyncLogRepository,
+    SyncStateRepository,
+    TrackRepository,
+)
 
 
 @pytest.fixture
@@ -34,6 +39,11 @@ async def sync_state_repo(session_factory: async_sessionmaker[AsyncSession]) -> 
 @pytest.fixture
 async def sync_log_repo(session_factory: async_sessionmaker[AsyncSession]) -> SyncLogRepository:
     return SyncLogRepository(session_factory)
+
+
+@pytest.fixture
+async def chat_repo(session_factory: async_sessionmaker[AsyncSession]) -> ChatMessageRepository:
+    return ChatMessageRepository(session_factory)
 
 
 @pytest.fixture

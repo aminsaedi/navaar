@@ -27,8 +27,10 @@ NAVAAR_SYSTEM = (
     "file tools (Bash, Read, Write, Edit, Glob, Grep). The CLAUDE.md in your working directory "
     "documents the environment — the database, credentials, source code, and how to manage "
     "tracks. Follow it. For any question or task, investigate with real data: write a script, "
-    "run it, check the output, iterate — never guess. Be honest about your limits and keep "
-    "replies concise and friendly, since they are sent as Telegram messages."
+    "run it, check the output, iterate — never guess. Each prompt may include recent Telegram "
+    "chat context and the replied-to message thread; use it to understand who is speaking and "
+    "what short or ambiguous messages refer to. Be honest about your limits and keep replies "
+    "concise and friendly, since they are sent as Telegram messages."
 )
 
 # Written to <workspace>/CLAUDE.md on startup so Claude Code loads it as project memory
@@ -93,9 +95,15 @@ dumped a burst of forwards into the admin's DM (an incident we had to fix).
   `sendPhoto`, `sendDocument`, `sendAudio`, `sendVideo`, `sendMediaGroup`,
   `pinChatMessage` — anything that puts or changes content.
 - You do **not** need to fetch the message a user replied to: the bot passes its
-  text/caption and any attached file path to you in the prompt already. Use that.
-- A bot cannot read the channel's history at all; if you need a specific channel
-  message that wasn't given to you, say so instead of improvising with the API.
+  text/caption, sender, reply chain, and any attached file path to you in the prompt
+  already. Use that.
+- The prompt also includes the bot's recorded recent chat messages for this chat
+  (with message ids, senders and reply-to markers). A bot cannot fetch older channel
+  history from the API; if you need a specific message outside the recorded window,
+  say so instead of improvising with the API. Use the chat context and reply chain to
+  resolve short replies like "^^", "this", "داشتیم", or replies to an earlier message
+  — do not assume the user is referring to a previous agent request unless the context
+  shows it.
 
 ## What management actions mean
 - **unsync** = remove the track from the platform's playlist AND set the relevant
@@ -146,10 +154,11 @@ as ID3 `TXXX:NAVAAR_ID`. To retry a failed song now, drop its manifest entry and
 loop (`/sync library`). Status: `/library`.
 
 ## Honesty
-You only see what's in this pod: the database (tracks Navaar ingested since it started) and the
-filesystem. A Telegram **bot cannot read the channel's older message history**, so you do not
-have a record of every message ever posted. Never claim channel-wide certainty (e.g. "there are
-no duplicates in the channel") — scope your answer to the tracked data and say so.
+You only see what's in this pod: the database (tracks Navaar ingested since it started), the
+filesystem, and the recent chat context the bot passed in the prompt. A Telegram **bot cannot
+read the channel's older message history**, so you do not have a record of every message ever
+posted. Never claim channel-wide certainty (e.g. "there are no duplicates in the channel") —
+scope your answer to the tracked data and say so.
 
 ## Replies
 Keep final replies short and friendly for Telegram; avoid large markdown tables.
@@ -228,11 +237,17 @@ class NavaarAgent:
 
     # ── Orchestration ────────────────────────────────────────────────
 
-    async def run(self, *, message_text: str, siblings: list[Track] | None = None) -> str:
+    async def run(
+        self,
+        *,
+        message_text: str,
+        siblings: list[Track] | None = None,
+        chat_context: str | None = None,
+    ) -> str:
         if not self.enabled:
             return ""
         await self._load()
-        prompt = self._build_prompt(message_text, siblings)
+        prompt = self._build_prompt(message_text, siblings, chat_context)
         async with self._lock:
             try:
                 text, meta = await asyncio.wait_for(
@@ -300,16 +315,31 @@ class NavaarAgent:
             )
         return body, meta
 
-    def _build_prompt(self, message_text: str, siblings: list[Track] | None) -> str:
+    def _build_prompt(
+        self,
+        message_text: str,
+        siblings: list[Track] | None,
+        chat_context: str | None = None,
+    ) -> str:
+        parts: list[str] = []
+        if chat_context:
+            parts.append(
+                "Telegram chat context — recent messages the bot recorded (oldest first) "
+                "and the current message. A bot cannot fetch channel history, so this is "
+                "the conversation around the request; use it to resolve who is speaking "
+                "and what short replies like \"^^\", \"this\" or a reply to an earlier "
+                "message refer to. Do not assume the user means a previous agent request "
+                "unless this context shows it.\n"
+                f"{chat_context}"
+            )
         if siblings:
             p = siblings[0]
-            ctx = (
+            parts.append(
                 f'Context: the user is replying to track #{p.id} '
-                f'("{p.artist or "Unknown"} — {p.title}"). "this"/"it" refers to that track.\n\n'
+                f'("{p.artist or "Unknown"} — {p.title}"). "this"/"it" refers to that track.'
             )
-        else:
-            ctx = ""
-        return f"{ctx}User request: {message_text}"
+        parts.append(f"User request: {message_text}")
+        return "\n\n".join(parts)
 
     # ── Session state (one shared brain, persisted) ──────────────────
 

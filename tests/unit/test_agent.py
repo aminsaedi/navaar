@@ -113,6 +113,25 @@ async def test_run_disabled_is_noop(track_repo, tmp_path) -> None:
     assert out == ""
 
 
+async def test_run_includes_chat_context_in_prompt(track_repo, tmp_path) -> None:
+    agent = _agent(track_repo, tmp_path)
+    captured = {}
+
+    async def gen(*args, **kwargs):
+        captured["prompt"] = kwargs.get("prompt")
+        yield _result("ok")
+
+    with patch("navaar.telegram.agent.query", gen):
+        await agent.run(
+            message_text="^^",
+            siblings=None,
+            chat_context="[#1816 Hossein Mirsaeidi]: داشتیم (↳ reply to #608)",
+        )
+    assert "Telegram chat context" in captured["prompt"]
+    assert "Hossein Mirsaeidi" in captured["prompt"]
+    assert "داشتیم" in captured["prompt"]
+
+
 async def test_run_includes_track_context_in_prompt(track_repo, tmp_path) -> None:
     agent = _agent(track_repo, tmp_path)
     siblings = await _mk_logical(track_repo)

@@ -28,13 +28,19 @@ from telegram.ext import (
     filters,
 )
 
-from navaar.db.repository import SyncLogRepository, SyncStateRepository, TrackRepository
+from navaar.db.repository import (
+    ChatMessageRepository,
+    SyncLogRepository,
+    SyncStateRepository,
+    TrackRepository,
+)
 from navaar.metrics import RETRIES_TOTAL, TRACKS_DISCOVERED
 from navaar.services import SVC_ICON, SVC_LABEL, is_sync_caption
 from navaar.sync.fanout import FanOut
 from navaar.telegram.voice_id import VoiceIdentifier
 
 if TYPE_CHECKING:
+    from navaar.db.models import ChatMessage
     from navaar.spotify.client import SpotifyClient
     from navaar.sync.engine import SyncEngine
     from navaar.ytmusic.client import YTMusicClient
@@ -106,6 +112,7 @@ class NavaarBot:
         track_repo: TrackRepository,
         sync_log: SyncLogRepository,
         sync_state: SyncStateRepository | None = None,
+        chat_repo: ChatMessageRepository | None = None,
         sync_engine: SyncEngine | None = None,
         yt_client: YTMusicClient | None = None,
         sp_client: SpotifyClient | None = None,
@@ -118,6 +125,7 @@ class NavaarBot:
         self._tracks = track_repo
         self._log = sync_log
         self._state = sync_state
+        self._chats = chat_repo
         self._engine = sync_engine
         self._yt = yt_client
         self._sp = sp_client
@@ -270,6 +278,7 @@ class NavaarBot:
         message = update.channel_post
         if not message or message.chat_id != self._channel_id:
             return
+        await self._remember_message(message, context)
         text = message.text or message.caption or ""
         if not text or not self._bot_username or f"@{self._bot_username}".lower() not in text.lower():
             return
@@ -297,6 +306,7 @@ class NavaarBot:
         reply_ctx = await self._reply_context(message, context)
         if reply_ctx:
             text = f"{reply_ctx}\n\n{text}"
+        chat_context = await self._chat_context(message, context)
 
         # Feedback in the channel: Telegram does NOT render typing indicators in
         # channels, so post an editable placeholder and swap in the real answer when
@@ -307,12 +317,22 @@ class NavaarBot:
             placeholder = await message.reply_text(
                 "\U0001f916 On it…", disable_web_page_preview=True
             )
-        result = await self._agent.run(message_text=text, siblings=siblings)
+        result = await self._agent.run(
+            message_text=text, siblings=siblings, chat_context=chat_context
+        )
         edited = False
         if placeholder is not None:
             with contextlib.suppress(Exception):
                 await placeholder.edit_text(result, disable_web_page_preview=True)
                 edited = True
+            if edited:
+                await self._remember_message(
+                    placeholder,
+                    context,
+                    sender="Navaar",
+                    text=result,
+                    reply_to_id=message.message_id,
+                )
             if not edited:
                 # Edit failed (e.g. result too long) — drop the stale placeholder so it
                 # doesn't linger beside the real reply.
@@ -321,7 +341,14 @@ class NavaarBot:
         if not edited:
             # Suppressed so an oversized reply can't propagate out of the handler.
             with contextlib.suppress(Exception):
-                await message.reply_text(result, disable_web_page_preview=True)
+                sent = await message.reply_text(result, disable_web_page_preview=True)
+                await self._remember_message(
+                    sent,
+                    context,
+                    sender="Navaar",
+                    text=result,
+                    reply_to_id=message.message_id,
+                )
 
     async def _handle_dm_message(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -335,6 +362,7 @@ class NavaarBot:
         message = update.message
         if not message:
             return
+        await self._remember_message(message, context)
         if message.text:
             text = message.text
             reply_ctx = await self._reply_context(message, context)
@@ -356,29 +384,238 @@ class NavaarBot:
         await tg_file.download_to_drive(dest)
         return dest
 
+    # ── Chat context (recent messages + reply thread) ─────────────────
+
+    _CONTEXT_WINDOW = 20
+    _CONTEXT_TEXT_LIMIT = 500
+
+    @staticmethod
+    def _message_text(message) -> str:
+        text = getattr(message, "text", None)
+        if not isinstance(text, str) or not text:
+            caption = getattr(message, "caption", None)
+            text = caption if isinstance(caption, str) else ""
+        audio = getattr(message, "audio", None)
+        if audio is not None and not isinstance(audio, str):
+            performer = getattr(audio, "performer", None)
+            title = getattr(audio, "title", None)
+            label = " — ".join(
+                x for x in (performer, title) if isinstance(x, str) and x
+            )
+            if label:
+                text = f"{text} [audio: {label}]" if text else f"[audio: {label}]"
+        if not text:
+            if getattr(message, "photo", None):
+                text = "[photo]"
+            else:
+                document = getattr(message, "document", None)
+                if document is not None and not isinstance(document, str):
+                    name = getattr(document, "file_name", None)
+                    text = (
+                        f"[document: {name}]"
+                        if isinstance(name, str) and name
+                        else "[document]"
+                    )
+                elif getattr(message, "voice", None):
+                    text = "[voice message]"
+                elif getattr(message, "video", None):
+                    text = "[video]"
+                elif getattr(message, "sticker", None):
+                    text = "[sticker]"
+        return (text or "[message]").strip()
+
+    @staticmethod
+    def _message_sender(message, bot_id: int | None = None) -> str:
+        user = getattr(message, "from_user", None)
+        if user is not None and not isinstance(user, str):
+            uid = getattr(user, "id", None)
+            if bot_id is not None and uid == bot_id:
+                return "Navaar (bot)"
+            full_name = getattr(user, "full_name", None)
+            if isinstance(full_name, str) and full_name:
+                username = getattr(user, "username", None)
+                if isinstance(username, str) and username:
+                    return f"{full_name} (@{username})"
+                return full_name
+        signature = getattr(message, "author_signature", None)
+        if isinstance(signature, str) and signature:
+            return signature
+        sender_chat = getattr(message, "sender_chat", None)
+        if sender_chat is not None and not isinstance(sender_chat, str):
+            title = getattr(sender_chat, "title", None)
+            if isinstance(title, str) and title:
+                return title
+        return "Navaar"
+
+    @staticmethod
+    def _reply_to_id(message) -> int | None:
+        replied = getattr(message, "reply_to_message", None)
+        mid = getattr(replied, "message_id", None)
+        return mid if isinstance(mid, int) and not isinstance(mid, bool) else None
+
+    @staticmethod
+    def _message_created_at(message) -> datetime | None:
+        when = getattr(message, "date", None)
+        return when if isinstance(when, datetime) else None
+
+    @staticmethod
+    def _bot_id(context: ContextTypes.DEFAULT_TYPE | None) -> int | None:
+        if context is None:
+            return None
+        try:
+            bot_id = context.bot.id
+        except Exception:
+            return None
+        return bot_id if isinstance(bot_id, int) else None
+
+    async def _remember_message(
+        self,
+        message,
+        context: ContextTypes.DEFAULT_TYPE | None = None,
+        *,
+        sender: str | None = None,
+        text: str | None = None,
+        reply_to_id: int | None = None,
+    ) -> None:
+        """Persist one Telegram message so later requests can see the chat around them."""
+        if self._chats is None or message is None:
+            return
+        chat_id = getattr(message, "chat_id", None)
+        message_id = getattr(message, "message_id", None)
+        if (
+            not isinstance(chat_id, int)
+            or not isinstance(message_id, int)
+            or isinstance(message_id, bool)
+        ):
+            return
+        try:
+            await self._chats.remember(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=self._message_text(message) if text is None else text,
+                sender=(
+                    self._message_sender(message, self._bot_id(context))
+                    if sender is None
+                    else sender
+                ),
+                reply_to_id=(
+                    self._reply_to_id(message) if reply_to_id is None else reply_to_id
+                ),
+                created_at=self._message_created_at(message),
+            )
+        except Exception:
+            logger.warning("chat_message_record_failed", message_id=message_id, exc_info=True)
+
+    async def _record_incoming(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Runs before the other handlers (group -1): records every channel post
+        in our channel and every admin DM, mentions or not, so the NL agent has
+        recent chat context. A bot cannot fetch channel history from the API."""
+        if self._chats is None:
+            return
+        message = getattr(update, "channel_post", None) or getattr(update, "message", None)
+        if message is None:
+            return
+        if getattr(update, "channel_post", None) is not None:
+            if message.chat_id != self._channel_id:
+                return
+        elif not self._is_admin(update):
+            return
+        await self._remember_message(message, context)
+
+    def _format_chat_message(self, row: ChatMessage, *, limit: int | None = None) -> str:
+        when = ""
+        dt = getattr(row, "created_at", None)
+        if isinstance(dt, datetime):
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(UTC)
+            when = dt.strftime("%Y-%m-%d %H:%M UTC")
+        sender = getattr(row, "sender", None) or "unknown"
+        body = re.sub(r"\s+", " ", str(getattr(row, "text", "") or "")).strip()
+        cap = limit or self._CONTEXT_TEXT_LIMIT
+        if len(body) > cap:
+            body = body[:cap] + "…"
+        reply_note = ""
+        rid = getattr(row, "reply_to_id", None)
+        if isinstance(rid, int) and not isinstance(rid, bool):
+            reply_note = f" (↳ reply to #{rid})"
+        mid = getattr(row, "message_id", None)
+        stamp = f"{when} " if when else ""
+        return f"[#{mid} {stamp}{sender}]{reply_note}: {body}"
+
+    async def _track_label(self, message_id: int) -> str | None:
+        if self._tracks is None:
+            return None
+        try:
+            track = await self._tracks.get_logical_track_by_message_id(message_id)
+        except Exception:
+            return None
+        if track is None or not isinstance(getattr(track, "id", None), int):
+            return None
+        artist = getattr(track, "artist", None) or "Unknown"
+        title = getattr(track, "title", None) or "Unknown"
+        return f'track #{track.id} "{artist} — {title}"'
+
+    async def _chat_context(
+        self, message, context: ContextTypes.DEFAULT_TYPE
+    ) -> str:
+        lines: list[str] = []
+        chat_id = getattr(message, "chat_id", None)
+        message_id = getattr(message, "message_id", None)
+        if (
+            self._chats is not None
+            and isinstance(chat_id, int)
+            and isinstance(message_id, int)
+        ):
+            try:
+                rows = await self._chats.recent(
+                    chat_id, limit=self._CONTEXT_WINDOW, before_message_id=message_id
+                )
+            except Exception:
+                logger.warning("chat_history_read_failed", exc_info=True)
+                rows = []
+            if rows:
+                lines.append("Recent messages in this chat (oldest first):")
+                lines.extend(self._format_chat_message(row) for row in rows)
+        sender = self._message_sender(message, self._bot_id(context))
+        current = f"Current message: id={message_id}, from {sender}"
+        reply_id = self._reply_to_id(message)
+        if isinstance(reply_id, int):
+            current += f", replying to #{reply_id}"
+        lines.append(current)
+        return "\n".join(lines)
+
     async def _reply_context(self, message, context: ContextTypes.DEFAULT_TYPE) -> str:
-        """The content of the message `message` replies to, as a prompt prefix.
+        """The message `message` replies to plus its reply chain, as a prompt prefix.
 
         The agent must never fetch channel messages itself: a bot cannot read
-        channel history, and the obvious workaround — `forwardMessage` — is not a
-        read: it *posts a copy into the destination chat*. Probing message ids
-        with it dumped a burst of forwards into the admin's DM (the spam bug).
-        So the bot hands the agent the replied-to message directly: its
-        text/caption, and any attached photo/document saved to disk.
+        channel history, and `forwardMessage` is not a read — it *posts a copy into
+        the destination chat*. So the bot hands the agent the replied-to message
+        directly (text/caption + any attached photo/document saved to disk), and
+        walks the reply chain through the recorded chat history / track table.
         """
         replied = getattr(message, "reply_to_message", None)
         # A real Telegram message_id is an int; anything else (or None) means
         # there is no usable replied-to message.
         if replied is None or not isinstance(getattr(replied, "message_id", None), int):
             return ""
-        parts = [f"[the message being replied to, id={replied.message_id}]"]
-        if getattr(replied, "text", None):
-            parts.append(replied.text)
-        if getattr(replied, "caption", None):
-            parts.append(replied.caption)
+        replied_id = replied.message_id
+        sender = self._message_sender(replied, self._bot_id(context))
+        parts = [f"[the message being replied to, id={replied_id}, from {sender}]"]
+        text = getattr(replied, "text", None)
+        if isinstance(text, str) and text:
+            parts.append(text)
+        caption = getattr(replied, "caption", None)
+        if isinstance(caption, str) and caption:
+            parts.append(caption)
         audio = getattr(replied, "audio", None)
-        if audio is not None and getattr(audio, "title", None):
-            parts.append(f"[replied-to audio: {audio.performer or ''} — {audio.title or ''}]")
+        if audio is not None and not isinstance(audio, str):
+            performer = getattr(audio, "performer", None)
+            title = getattr(audio, "title", None)
+            if isinstance(title, str) and title:
+                who = performer if isinstance(performer, str) else ""
+                parts.append(f"[replied-to audio: {who} — {title}]")
         photo = getattr(replied, "photo", None)
         document = getattr(replied, "document", None)
         if isinstance(photo, (list, tuple)) and photo:
@@ -395,6 +632,56 @@ class NavaarBot:
                 parts.append(f"[replied-to file saved at {dest}]")
             except Exception:
                 parts.append("[replied-to file could not be downloaded]")
+        stored = None
+        chat_id = getattr(message, "chat_id", None)
+        if self._chats is not None and isinstance(chat_id, int):
+            try:
+                stored = await self._chats.get(chat_id, replied_id)
+            except Exception:
+                logger.warning("chat_reply_lookup_failed", exc_info=True)
+        if stored is not None and len(parts) == 1:
+            body = getattr(stored, "text", None)
+            if isinstance(body, str) and body:
+                parts.append(body)
+        parent_id: int | None = None
+        if stored is not None and isinstance(getattr(stored, "reply_to_id", None), int):
+            parent_id = stored.reply_to_id
+        else:
+            nested = getattr(replied, "reply_to_message", None)
+            nested_id = getattr(nested, "message_id", None)
+            if isinstance(nested_id, int) and not isinstance(nested_id, bool):
+                parent_id = nested_id
+        seen = {replied_id}
+        while (
+            isinstance(parent_id, int)
+            and not isinstance(parent_id, bool)
+            and parent_id not in seen
+            and len(seen) <= 5
+        ):
+            seen.add(parent_id)
+            parent = None
+            if self._chats is not None and isinstance(chat_id, int):
+                try:
+                    parent = await self._chats.get(chat_id, parent_id)
+                except Exception:
+                    parent = None
+            if parent is not None:
+                parts.append(
+                    f"[in reply to #{parent_id}: {self._format_chat_message(parent)}]"
+                )
+                next_id = getattr(parent, "reply_to_id", None)
+                parent_id = (
+                    next_id
+                    if isinstance(next_id, int) and not isinstance(next_id, bool)
+                    else None
+                )
+                continue
+            label = await self._track_label(parent_id)
+            if label:
+                parts.append(f"[in reply to #{parent_id}: {label}]")
+            else:
+                parts.append(f"[in reply to #{parent_id}: not in recorded history]")
+            break
         return "\n".join(parts)
 
     async def _handle_dm_photo(
@@ -420,6 +707,7 @@ class NavaarBot:
         delete the placeholder and send the real reply. All feedback is best-effort —
         it can never block or break the actual answer."""
         chat_id = message.chat_id
+        chat_context = await self._chat_context(message, context)
         typing = asyncio.create_task(self._keep_typing(context, chat_id))
         placeholder = None
         try:
@@ -427,7 +715,9 @@ class NavaarBot:
                 placeholder = await message.reply_text(
                     "\U0001f916 Navaar agent is handling your request…"
                 )
-            result = await self._agent.run(message_text=text, siblings=siblings)
+            result = await self._agent.run(
+                message_text=text, siblings=siblings, chat_context=chat_context
+            )
         finally:
             typing.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -435,7 +725,14 @@ class NavaarBot:
             if placeholder is not None:
                 with contextlib.suppress(Exception):
                     await placeholder.delete()
-        await message.reply_text(result, disable_web_page_preview=True)
+        sent = await message.reply_text(result, disable_web_page_preview=True)
+        await self._remember_message(
+            sent,
+            context,
+            sender="Navaar",
+            text=result,
+            reply_to_id=message.message_id,
+        )
 
     async def _keep_typing(self, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
         """Re-send the 'typing…' chat action every few seconds until cancelled — Telegram
@@ -1641,6 +1938,16 @@ class NavaarBot:
             .write_timeout(120)
             .connect_timeout(30)
             .build()
+        )
+
+        # Record every channel post / admin DM before other handlers run, so the
+        # NL agent gets the recent chat context around any request.
+        self._app.add_handler(
+            MessageHandler(
+                filters.UpdateType.CHANNEL_POST | filters.ChatType.PRIVATE,
+                self._record_incoming,
+            ),
+            group=-1,
         )
 
         # Channel post handler

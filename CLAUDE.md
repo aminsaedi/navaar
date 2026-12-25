@@ -266,6 +266,16 @@ spotify"), or DM the bot (admin-gated; "how many failed tracks are there?").
   driven by Telegram messages (track titles are attacker-influenceable). `bypassPermissions`
   approves everything. Bounded by an enable flag, `max_turns`, an overall `wait_for(timeout)`,
   a single-flight `asyncio.Lock`, and the channel-mention / admin-DM gates. Accepted tradeoff.
+- **Chat context**: a Telegram bot cannot fetch channel history, so every channel post and
+  admin DM is recorded (upsert) in the `chat_messages` table by a group `-1` recorder handler
+  (`_record_incoming` → `ChatMessageRepository`). Each agent request passes a recent window
+  (last 20 messages with ids, timestamps, sender names, reply-to ids) plus the current
+  message's sender as `chat_context`, and `_reply_context` walks the replied-to message's
+  reply chain through `chat_messages` and the track table (so "^^" replying to "داشتیم"
+  replying to a track resolves to the track). The recorded window starts when the table
+  fills; older replies fall back to track lookup or say "not in recorded history". The
+  agent is told to use this context instead of assuming a short message refers to an old
+  agent request.
 - Target resolution: `get_logical_track_by_message_id` (matches `tg_message_id` or
   `card_message_id`) + `get_sibling_tracks`, passed to the agent as prompt context. Channel
   gate = posting rights (channel posts have no `from_user`); DM gate = `_is_admin`. Config:

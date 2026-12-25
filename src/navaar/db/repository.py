@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from navaar.db.models import SyncLog, SyncState, Track
+from navaar.db.models import ChatMessage, SyncLog, SyncState, Track
 
 
 class TrackRepository:
@@ -418,3 +418,82 @@ class SyncLogRepository:
                 select(SyncLog).order_by(SyncLog.id.desc()).limit(limit)
             )
             return list(result.scalars().all())
+
+
+class ChatMessageRepository:
+    """Read/write recent Telegram messages per chat (bot chat-context memory)."""
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._sf = session_factory
+
+    async def remember(
+        self,
+        *,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        sender: str | None = None,
+        reply_to_id: int | None = None,
+        created_at: datetime | None = None,
+    ) -> None:
+        """Insert or update one message. Upsert so an edited placeholder (or a
+        message seen by both the recorder and a command handler) keeps one row."""
+        when = created_at
+        if when is not None and when.tzinfo is not None:
+            when = when.astimezone(UTC).replace(tzinfo=None)
+        async with self._sf() as session:
+            result = await session.execute(
+                select(ChatMessage)
+                .where(
+                    ChatMessage.chat_id == chat_id,
+                    ChatMessage.message_id == message_id,
+                )
+                .limit(1)
+            )
+            row = result.scalar_one_or_none()
+            if row is not None:
+                row.text = text
+                row.sender = sender
+                row.reply_to_id = reply_to_id
+                if when is not None:
+                    row.created_at = when
+            else:
+                session.add(
+                    ChatMessage(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        reply_to_id=reply_to_id,
+                        sender=sender,
+                        text=text,
+                        created_at=when or datetime.now(UTC).replace(tzinfo=None),
+                    )
+                )
+            await session.commit()
+
+    async def get(self, chat_id: int, message_id: int) -> ChatMessage | None:
+        async with self._sf() as session:
+            result = await session.execute(
+                select(ChatMessage)
+                .where(
+                    ChatMessage.chat_id == chat_id,
+                    ChatMessage.message_id == message_id,
+                )
+                .limit(1)
+            )
+            return result.scalar_one_or_none()
+
+    async def recent(
+        self,
+        chat_id: int,
+        *,
+        limit: int = 20,
+        before_message_id: int | None = None,
+    ) -> list[ChatMessage]:
+        """The last ``limit`` stored messages in a chat, oldest first."""
+        async with self._sf() as session:
+            stmt = select(ChatMessage).where(ChatMessage.chat_id == chat_id)
+            if before_message_id is not None:
+                stmt = stmt.where(ChatMessage.message_id < before_message_id)
+            stmt = stmt.order_by(ChatMessage.message_id.desc()).limit(limit)
+            result = await session.execute(stmt)
+            return list(reversed(result.scalars().all()))

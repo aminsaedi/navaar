@@ -13,7 +13,12 @@ from telegram import Update
 from navaar.api.server import create_app
 from navaar.config import Settings
 from navaar.db.engine import close_db, get_session_factory, init_db
-from navaar.db.repository import SyncLogRepository, SyncStateRepository, TrackRepository
+from navaar.db.repository import (
+    ChatMessageRepository,
+    SyncLogRepository,
+    SyncStateRepository,
+    TrackRepository,
+)
 from navaar.metrics import UP, init_metrics
 from navaar.sync.engine import SyncEngine
 from navaar.sync.tg_to_yt import TgToYtSync
@@ -80,6 +85,7 @@ async def run() -> None:
     track_repo = TrackRepository(sf)
     sync_state = SyncStateRepository(sf)
     sync_log = SyncLogRepository(sf)
+    chat_repo = ChatMessageRepository(sf)
 
     # A previous process may have died mid-cycle, leaving tracks in a transient
     # status that no query looks for. Requeue them before the loops start.
@@ -124,6 +130,7 @@ async def run() -> None:
         track_repo=track_repo,
         sync_log=sync_log,
         sync_state=sync_state,
+        chat_repo=chat_repo,
         yt_client=yt_client,
         sp_client=sp_client,
         dislike_threshold=settings.dislike_removal_threshold,

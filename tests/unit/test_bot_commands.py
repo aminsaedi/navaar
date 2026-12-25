@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from navaar.db.repository import TrackRepository
 from navaar.telegram.bot import NavaarBot
 
 
@@ -312,3 +314,106 @@ async def test_channel_control_command_intercepted() -> None:
     bot._agent.reset.assert_awaited_once()
     bot._agent.run.assert_not_called()
     msg.reply_text.assert_awaited_once()
+
+
+# ── Chat context (recent messages + reply chain) ─────────────────────
+
+
+@pytest.mark.asyncio
+async def test_chat_message_repo_remembers_upserts_and_lists_recent(chat_repo) -> None:
+    await chat_repo.remember(
+        chat_id=-100, message_id=1, text="old", sender="A", created_at=datetime.now(UTC)
+    )
+    await chat_repo.remember(chat_id=-100, message_id=2, text="reply", sender="B", reply_to_id=1)
+    await chat_repo.remember(chat_id=-100, message_id=2, text="edited", sender="B", reply_to_id=1)
+    row = await chat_repo.get(-100, 2)
+    assert row is not None and row.text == "edited"
+    rows = await chat_repo.recent(-100, limit=10)
+    assert [r.message_id for r in rows] == [1, 2]
+    rows_before = await chat_repo.recent(-100, limit=10, before_message_id=2)
+    assert [r.message_id for r in rows_before] == [1]
+
+
+@pytest.mark.asyncio
+async def test_record_incoming_stores_non_mention_channel_post(chat_repo) -> None:
+    bot = NavaarBot(
+        token="x",
+        channel_id=-100,
+        admin_user_ids=[111],
+        track_repo=MagicMock(),
+        sync_log=MagicMock(),
+        chat_repo=chat_repo,
+    )
+    msg = _channel_msg("داشتیم")
+    msg.message_id = 1816
+    msg.chat_id = -100
+    msg.from_user = None
+    msg.author_signature = "Hossein Mirsaeidi"
+    rt = MagicMock()
+    rt.message_id = 608
+    msg.reply_to_message = rt
+    update = MagicMock()
+    update.channel_post = msg
+    update.message = None
+    await bot._record_incoming(update, MagicMock())
+    row = await chat_repo.get(-100, 1816)
+    assert row is not None
+    assert row.text == "داشتیم"
+    assert row.sender == "Hossein Mirsaeidi"
+    assert row.reply_to_id == 608
+
+
+@pytest.mark.asyncio
+async def test_channel_mention_passes_chat_context_and_reply_chain(
+    chat_repo, track_repo: TrackRepository
+) -> None:
+    # Reproduce the 1817 case: Amin replies to Hossein's "داشتیم" (a reply to
+    # track #6's post). The repo no longer has 608 in its recent window, but the
+    # track table can resolve it, and the chat context frames the exchange.
+    track = await track_repo.create_track(
+        direction="tg_to_yt",
+        status="synced",
+        title="Old Song",
+        artist="Old Artist",
+        tg_message_id=608,
+    )
+    await chat_repo.remember(
+        chat_id=-100, message_id=1814, text="🗣 سیاوش قمیشی", sender="Amin"
+    )
+    await chat_repo.remember(
+        chat_id=-100,
+        message_id=1816,
+        text="داشتیم",
+        sender="Hossein Mirsaeidi",
+        reply_to_id=608,
+    )
+    bot = NavaarBot(
+        token="x",
+        channel_id=-100,
+        admin_user_ids=[111],
+        track_repo=track_repo,
+        sync_log=MagicMock(),
+        chat_repo=chat_repo,
+    )
+    bot._bot_username = "navar_syncer_bot"
+    bot._agent = MagicMock(enabled=True, run=AsyncMock(return_value="ok"))
+    msg = _channel_msg("@navar_syncer_bot ^^", reply_to=1816)
+    msg.message_id = 1817
+    msg.chat_id = -100
+    msg.date = datetime.now(UTC)
+    msg.from_user = None
+    msg.author_signature = "Amin"
+    rt = msg.reply_to_message
+    rt.text = "داشتیم"
+    rt.from_user = None
+    rt.author_signature = "Hossein Mirsaeidi"
+    await bot._handle_channel_command(MagicMock(channel_post=msg), MagicMock())
+
+    kwargs = bot._agent.run.await_args.kwargs
+    assert "Hossein Mirsaeidi" in kwargs["chat_context"]
+    assert "داشتیم" in kwargs["chat_context"]
+    assert "#1814" in kwargs["chat_context"]
+    assert "from Amin" in kwargs["chat_context"]
+    assert "Hossein Mirsaeidi" in kwargs["message_text"]
+    assert f"track #{track.id}" in kwargs["message_text"]
+    assert "Old Artist — Old Song" in kwargs["message_text"]
